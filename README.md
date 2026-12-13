@@ -149,9 +149,10 @@ check are counted ("still dead: N"), not listed again.
 State and temporary ffprobe samples live in Dispatcharr's plugin data directory. The default paths are
 `/data/plugins/_data/stream-probe/` for a registry install or `/data/plugins/_data/stream_probe/` for a ZIP import.
 
-Starting in 1.2.3, state lives only in Dispatcharr's plugin data folder. To keep state from an earlier
-version, disable the plugin and copy the contents of `/data/plugin_data/stream_probe/` into the matching directory above.
-Without the manual copy, the plugin starts fresh. After installing and enabling the plugin, restart the
+Starting in 1.2.3, state lives only in Dispatcharr's plugin data folder. Versions 1.2.1 and later already keep state
+there, so upgrading from them needs no copy. Only when upgrading from a version before 1.2.1, and only if the directory
+above is empty, disable the plugin and copy the contents of `/data/plugin_data/stream_probe/` into it. Never copy over a
+directory that already has state: it is newer than the old folder. Without the manual copy, an older install starts fresh. After installing and enabling the plugin, restart the
 Dispatcharr container so the Celery worker registers plugin tasks.
 
 ## Development
