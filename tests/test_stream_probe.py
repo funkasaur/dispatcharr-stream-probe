@@ -1,6 +1,7 @@
 """Stream Probe tests; no Django, Redis or Celery needed. Run: python3 -m unittest discover -s tests"""
 import datetime
 import importlib.util
+import json
 import pathlib
 import sys
 import tempfile
@@ -109,7 +110,7 @@ class StreamProbeLogic(unittest.TestCase):
 
     def test_manifest_v2(self):
         p = sp.Plugin
-        self.assertEqual((p.manifest_version, p.version), (2, "1.2.2"))
+        self.assertEqual((p.manifest_version, p.version), (2, "1.2.3"))
         self.assertTrue({"background_tasks", "subprocess", "outbound_network", "proxy_internals"} <= set(p.capabilities))
         self.assertIn("proxy_base", [f["id"] for f in p.fields])
 
@@ -121,23 +122,17 @@ class StreamProbeLogic(unittest.TestCase):
 class PluginStorage(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.legacy = self.root / "legacy"
         self.data_dir = self.root / "plugin-data"
-        self.enterContext(mock.patch.object(sp, "LEGACY_DATA_DIR", self.legacy))
-        self.enterContext(mock.patch.object(sp, "_context_data_dir", str(self.data_dir)))
 
-    def test_run_uses_and_records_context_data_dir(self):
-        sp._context_data_dir = str(self.root / "other")
+    def test_action_reads_context_data_dir(self):
         self.data_dir.mkdir()
         (self.data_dir / "state.json").write_text('{"channels": {"1": {"result": "ok"}}}')
         result = sp.Plugin().run("report", {}, {"data_dir": str(self.data_dir)})
         self.assertIn("1 channels", result["message"])
-        self.assertEqual(sp._data_dir(), str(self.data_dir))
-        self.assertEqual(sp.Plugin.version, "1.2.2")
+        self.assertEqual(sp.Plugin.version, "1.2.3")
         self.assertNotIn("filesystem_write", sp.Plugin.capabilities)
 
     def test_scheduled_path_uses_plugin_manager(self):
-        sp._context_data_dir = None
         loader = types.ModuleType("apps.plugins.loader")
         loader.PluginManager = mock.Mock()
         manager = loader.PluginManager.get.return_value
@@ -147,10 +142,12 @@ class PluginStorage(unittest.TestCase):
             with mock.patch.object(sp, "_redis"):
                 self.assertEqual(sp.run_window(), "probe user / XC password not set")
         manager.get_plugin.assert_called_once_with(sp.PLUGIN_KEY)
-        self.assertTrue((self.data_dir / "state.json").is_file())
+        state = json.loads((self.data_dir / "state.json").read_text())
+        self.assertEqual(state["run"]["trigger"], "schedule")
+        result = sp.Plugin().run("status", {}, {"data_dir": self.data_dir})
+        self.assertIn("Run (schedule)", result["message"])
 
     def test_fallback_uses_plugin_key_or_managed_slug(self):
-        sp._context_data_dir = None
         loader = types.ModuleType("apps.plugins.loader")
         loader.PluginManager = mock.Mock()
         loader.PluginManager.get.side_effect = RuntimeError("registry unavailable")
@@ -159,40 +156,9 @@ class PluginStorage(unittest.TestCase):
         first = models.PluginConfig.objects.filter.return_value.first
         first.side_effect = [None, types.SimpleNamespace(slug="stream-probe")]
         with mock.patch.dict(sys.modules, {"apps.plugins.loader": loader, "apps.plugins.models": models}), \
-             mock.patch.object(sp, "__file__", str(self.root / sp.PLUGIN_KEY / "plugin.py")), \
-             self.assertLogs(sp.LOGGER, level="WARNING") as logs:
+             mock.patch.object(sp, "__file__", str(self.root / sp.PLUGIN_KEY / "plugin.py")):
             self.assertEqual(sp._data_dir(), str(self.root / "_data" / sp.PLUGIN_KEY))
             self.assertEqual(sp._data_dir(), str(self.root / "_data" / "stream-probe"))
-        self.assertIn("Using fallback plugin storage", "\n".join(logs.output))
-
-    def test_migration_copies_once_and_leaves_legacy_state(self):
-        self.legacy.mkdir()
-        legacy = self.legacy / "state.json"
-        legacy.write_text('{"saved": true}')
-        with self.assertLogs(sp.LOGGER, level="INFO") as logs:
-            sp._data_dir()
-        dest = self.data_dir / "state.json"
-        self.assertEqual(dest.read_text(), '{"saved": true}')
-        self.assertIn("state.json", logs.output[0])
-        self.assertEqual(legacy.read_text(), '{"saved": true}')
-        dest.unlink()
-        sp._data_dir()
-        self.assertFalse(dest.exists())
-
-    def test_migration_skips_existing_state(self):
-        self.legacy.mkdir()
-        (self.legacy / "state.json").write_text('{"legacy": true}')
-        self.data_dir.mkdir()
-        dest = self.data_dir / "state.json"
-        dest.write_text('{"current": true}')
-
-        sp._data_dir()
-
-        self.assertEqual(dest.read_text(), '{"current": true}')
-
-    def test_missing_legacy_directory_is_ok(self):
-        self.assertEqual(sp._data_dir(), str(self.data_dir))
-        self.assertEqual([p for p in self.data_dir.iterdir() if p.name != ".migration.lock"], [])
 
     def test_ffprobe_sample_uses_plugin_storage_and_is_removed_on_error(self):
         chunk = (bytes([0x47, 0x01, 0, 0]) + bytes(184)) * 50
@@ -208,10 +174,10 @@ class PluginStorage(unittest.TestCase):
         with mock.patch.object(sp.urllib.request, "urlopen", return_value=response), \
              mock.patch.object(sp, "_channel_meta", return_value={}), \
              mock.patch.object(sp, "_ffprobe", side_effect=ffprobe):
-            result = sp.probe_channel({"xc_username": "user", "xc_password": "pass"}, (1, 1, "A", "", "uuid", 1))
+            result = sp.probe_channel({"xc_username": "user", "xc_password": "pass"}, (1, 1, "A", "", "uuid", 1), self.data_dir)
         self.assertEqual(result["result"], "no_video")
         self.assertIn("test ffprobe error", result["note"])
-        self.assertEqual([p for p in self.data_dir.iterdir() if p.name != ".migration.lock"], [])
+        self.assertEqual(list(self.data_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@ it) share its connections. keep_free counts the free connections of the whole lo
 profile's search/replace to one of the account's stream URLs and comparing the username/password in the result.
 """
 import datetime
-import fcntl
 import json
 import logging
 import os
@@ -38,8 +37,6 @@ from celery import shared_task
 
 PLUGIN_KEY = "stream_probe"
 TASK_NAME = "stream_probe.run_window"
-LEGACY_DATA_DIR = os.path.join("/data/plugin_data", PLUGIN_KEY)
-_context_data_dir = None
 LOCK_KEY = "stream_probe:lock"
 STOP_KEY = "stream_probe:stop"
 DEFAULT_PROXY_BASE = "http://127.0.0.1:9191"
@@ -114,72 +111,24 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def _migrate_state(data_dir):
-    pending = os.path.join(data_dir, ".legacy-migration")
-    complete = os.path.join(data_dir, ".legacy-migrated")
-    if os.path.exists(complete):
-        return
-
-    os.makedirs(data_dir, exist_ok=True)
-    # Actions and scheduled checks may start in different processes.
-    # A lock file opened with the plugin-local open keeps the migration inside plugin storage.
-    lock = open(os.path.join(data_dir, ".migration.lock"), "a", encoding="utf-8")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.exists(complete):
-            return
-        interrupted = os.path.exists(pending)
-        if not interrupted and any(name.endswith(".json") for name in os.listdir(data_dir)):
-            return
-        try:
-            names = sorted(name for name in os.listdir(LEGACY_DATA_DIR) if name.endswith(".json"))
-        except FileNotFoundError:
-            if interrupted:
-                raise
-            return
-        if not names:
-            return
-        if not interrupted:
-            with open(pending, "x", encoding="utf-8"):
-                pass
-        # Resume interrupted copies without replacing anything already published.
-        tmp = pending + ".tmp"
-        for name in names:
-            dest = os.path.join(data_dir, name)
-            if not os.path.exists(dest):
-                with open(os.path.join(LEGACY_DATA_DIR, name), "rb") as src, open(tmp, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.replace(tmp, dest)
-                LOGGER.info("Migrated legacy plugin state: %s", dest)
-        os.replace(pending, complete)
-    finally:
-        lock.close()
-
-
 def _data_dir():
-    data_dir = _context_data_dir
-    if not data_dir:
-        try:
-            from apps.plugins.loader import PluginManager
-            plugin = PluginManager.get().get_plugin(PLUGIN_KEY)
-            data_dir = plugin.data_dir if plugin else None
-        except Exception:
-            LOGGER.warning("Could not look up Dispatcharr plugin storage", exc_info=True)
-        if not data_dir:
-            # Managed installs keep the registry slug in the config even before discovery.
-            storage_key = PLUGIN_KEY
-            try:
-                from apps.plugins.models import PluginConfig
-                cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
-                if cfg and cfg.slug not in ("", ".", "..") and os.path.basename(cfg.slug) == cfg.slug:
-                    storage_key = cfg.slug
-            except Exception:
-                LOGGER.debug("Could not load plugin storage slug", exc_info=True)
-            plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            data_dir = os.path.join(plugins_dir, "_data", storage_key)
-            LOGGER.warning("Using fallback plugin storage: %s", data_dir)
-    _migrate_state(data_dir)
-    return data_dir
+    try:
+        from apps.plugins.loader import PluginManager
+        plugin = PluginManager.get().get_plugin(PLUGIN_KEY)
+    except Exception:
+        LOGGER.debug("Could not look up Dispatcharr plugin storage", exc_info=True)
+    else:
+        if plugin and plugin.data_dir:
+            return plugin.data_dir
+
+    # Before discovery, use the same parent directory and storage slug as the loader.
+    from apps.plugins.models import PluginConfig
+    cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
+    slug = cfg.slug if cfg else None
+    if not isinstance(slug, str) or slug in ("", ".", "..") or os.path.basename(slug) != slug:
+        slug = PLUGIN_KEY
+    plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(plugins_dir, "_data", slug)
 
 
 def _load_json(path, default):
@@ -674,8 +623,8 @@ def _ensure_schedule(settings):
     return f"Nightly run at {hour:02d}:{minute:02d} ({tz}), up to {settings.get('max_channels')} channels / {settings.get('window_minutes')} min."
 
 
-def _report():
-    st = _load_json(os.path.join(_data_dir(), "state.json"), {})
+def _report(data_dir=None):
+    st = _load_json(os.path.join(data_dir or _data_dir(), "state.json"), {})
     chans = st.get("channels") or {}
     if not chans:
         return {"status": "ok", "message": "Nothing probed yet."}
@@ -698,8 +647,8 @@ def _report():
     return {"status": "ok", "message": "\n".join(lines)}
 
 
-def _dead_list():
-    st = _load_json(os.path.join(_data_dir(), "state.json"), {})
+def _dead_list(data_dir=None):
+    st = _load_json(os.path.join(data_dir or _data_dir(), "state.json"), {})
     rows = [{"channel_id": int(k), "number": v.get("number"), "name": v.get("name"), "group": v.get("group"),
              "result": v.get("result"), "at": v.get("at"), "dead_count": v.get("dead_count", 1),
              "dead_since": v.get("dead_since") or v.get("at"), "note": (v.get("note") or "")[:120]}
@@ -708,8 +657,8 @@ def _dead_list():
     return {"status": "ok", "message": f"{len(rows)} channels failed their last check.", "dead": rows}
 
 
-def _status():
-    st = _load_json(os.path.join(_data_dir(), "state.json"), {})
+def _status(data_dir=None):
+    st = _load_json(os.path.join(data_dir or _data_dir(), "state.json"), {})
     run = st.get("run") or {}
     try:
         from django_celery_beat.models import PeriodicTask
@@ -738,7 +687,7 @@ def _status():
 
 class Plugin:
     name = "Stream Probe"
-    version = "1.2.2"
+    version = "1.2.3"
     description = ("Plays each channel for a few seconds through Dispatcharr's own proxy, one at a time, and records "
                    "resolution, codec, frame rate and bitrate on the stream that served it. Connection limits are "
                    "respected, so a busy account is skipped, never kicked. Report-only.")
@@ -756,8 +705,7 @@ class Plugin:
     actions = ACTIONS
 
     def run(self, action, params, context):
-        global _context_data_dir
-        _context_data_dir = context.get("data_dir") or _context_data_dir
+        data_dir = context.get("data_dir")
         settings = context.get("settings", {})
         params = params or {}
         if action == "probe_now":
@@ -770,11 +718,11 @@ class Plugin:
             _redis().set(STOP_KEY, "1", ex=3600)
             return {"status": "ok", "message": "Stop requested; the run ends after the current channel."}
         if action == "status":
-            return _status()
+            return _status(data_dir)
         if action == "report":
-            return _report()
+            return _report(data_dir)
         if action == "dead_list":
-            return _dead_list()
+            return _dead_list(data_dir)
         if action == "apply_schedule":
             return {"status": "ok", "message": _ensure_schedule(settings)}
         if action == "test_alert":
